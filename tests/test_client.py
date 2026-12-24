@@ -64,6 +64,23 @@ def make_client():
     return c
 
 
+class TestChannelOptions:
+    def test_unix_endpoint_sets_default_authority(self):
+        with mock.patch("dfget.client.grpc.insecure_channel") as create:
+            client = DfgetClient(endpoint="unix:///tmp/test-dfdaemon.sock")
+            create.assert_called_once_with(
+                "unix:///tmp/test-dfdaemon.sock",
+                options=[("grpc.default_authority", "localhost")],
+            )
+            client.close()
+
+    def test_tcp_endpoint_has_no_authority_override(self):
+        with mock.patch("dfget.client.grpc.insecure_channel") as create:
+            client = DfgetClient(endpoint="localhost:4000")
+            create.assert_called_once_with("localhost:4000", options=[])
+            client.close()
+
+
 class TestDownload:
     def test_http_request_fields(self, client, tmp_path):
         client._stub.DownloadTask.return_value = iter([started_response()])

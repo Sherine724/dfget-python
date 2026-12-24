@@ -110,7 +110,15 @@ class DfgetClient:
             endpoint or os.environ.get("DFGET_ENDPOINT") or DEFAULT_ENDPOINT
         )
         self._timeout = timeout
-        self._channel = grpc.insecure_channel(self._endpoint)
+        options = []
+        if self._endpoint.startswith("unix:"):
+            # grpcio derives the HTTP/2 :authority from the socket path for
+            # unix targets (e.g. "var%2Frun%2Fdragonfly%2Fdfdaemon.sock").
+            # tonic, used by dfdaemon, rejects that authority with an HTTP/2
+            # PROTOCOL_ERROR (RST_STREAM code 1) before the request reaches
+            # the handler, so override it with a valid value.
+            options.append(("grpc.default_authority", "localhost"))
+        self._channel = grpc.insecure_channel(self._endpoint, options=options)
         self._stub = dfdaemon_pb2_grpc.DfdaemonDownloadStub(self._channel)
 
     # ------------------------------------------------------------------
