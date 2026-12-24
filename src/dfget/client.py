@@ -385,6 +385,7 @@ class DfgetClient:
     ) -> DownloadResult:
         progress = DownloadProgress(task_id="")
         result = DownloadResult(task_id="", output=output)
+        from_cache = False
         try:
             for response in self._stub.DownloadTask(request):
                 result.task_id = response.task_id
@@ -397,10 +398,13 @@ class DfgetClient:
                     result.content_length = started.content_length
                     result.from_cache = started.is_finished
                     if started.is_finished:
-                        # The task is already fully available locally.
+                        # The task is already fully available locally. dfdaemon
+                        # may still emit piece-finished messages for it; do not
+                        # count them twice in the progress callback.
+                        from_cache = True
                         progress.downloaded = started.content_length
                         progress.finished_pieces = progress.total_pieces
-                elif kind == "download_piece_finished_response":
+                elif kind == "download_piece_finished_response" and not from_cache:
                     piece = response.download_piece_finished_response.piece
                     progress.downloaded += piece.length
                     progress.finished_pieces += 1

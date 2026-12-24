@@ -146,6 +146,22 @@ class TestDownload:
         assert result.from_cache is True
         assert result.content_length == 100
 
+    def test_cached_task_does_not_double_count_progress(self, client, tmp_path):
+        client._stub.DownloadTask.return_value = iter(
+            [
+                started_response(content_length=100, is_finished=True),
+                piece_finished_response(0, 0, 40),
+                piece_finished_response(1, 40, 60),
+            ]
+        )
+        events = []
+        client.download(
+            "https://example.com/file.txt",
+            str(tmp_path / "file.txt"),
+            on_progress=lambda p: events.append((p.downloaded, p.finished_pieces)),
+        )
+        assert events == [(100, 2), (100, 2), (100, 2)]
+
     def test_output_exists(self, client, tmp_path):
         existing = tmp_path / "file.txt"
         existing.write_text("data")
