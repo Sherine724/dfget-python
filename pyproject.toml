@@ -28,10 +28,16 @@ dev = [
     "grpcio-tools>=1.60.0",
     "pytest>=7.0",
 ]
+# Enables DownloadError.backend_status_code / backend_message for backend
+# failures reported through errordetails.v2.Backend.
+backend = [
+    "grpcio-status>=1.60.0",
+]
 
 [project.urls]
 Homepage = "https://d7y.io"
 Documentation = "https://d7y.io/docs/next/reference/commands/client/dfget/"
+Repository = "https://github.com/Sherine724/dfget-python"
 
 [tool.setuptools.packages.find]
 where = ["src"]

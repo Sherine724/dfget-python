@@ -13,12 +13,17 @@ Supported in this version:
 
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
+import logging
 import os
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 import grpc
 from google.protobuf import duration_pb2
@@ -37,6 +42,9 @@ DEFAULT_ENDPOINT = f"unix://{DEFAULT_SOCKET_PATH}"
 DEFAULT_TIMEOUT = 2 * 60 * 60  # 2 hours, same as dfget.
 DEFAULT_PRIORITY = 6  # Priority.LEVEL6, same as dfget.
 MIN_PIECE_LENGTH = 4 * 1024 * 1024  # 4 MiB.
+MAX_PIECE_LENGTH = 64 * 1024 * 1024  # 64 MiB, per common.v2.Download.
+MIN_PRIORITY = 0
+MAX_PRIORITY = 6  # Priority.LEVEL6.
 
 SchedulingPolicy = {
     "auto": common_pb2.AUTO,
@@ -76,10 +84,15 @@ class Entry:
 
 @dataclass
 class RepositoryResult:
-    """Result of downloading a whole HuggingFace/ModelScope repository."""
+    """Result of downloading a whole HuggingFace/ModelScope repository.
+
+    ``errors`` collects per-file failures when ``fail_fast=False`` was used;
+    it stays empty otherwise.
+    """
 
     output: str
     files: List[DownloadResult] = field(default_factory=list)
+    errors: List[Tuple[str, Exception]] = field(default_factory=list)
 
 
 def _duration(seconds: float) -> duration_pb2.Duration:
@@ -87,6 +100,21 @@ def _duration(seconds: float) -> duration_pb2.Duration:
     d.FromSeconds(int(seconds))
     d.nanos = int((seconds - int(seconds)) * 1e9)
     return d
+
+
+def _match_include(rel_path: str, pattern: str) -> bool:
+    """Match a relative repository path against an include pattern.
+
+    ``*`` matches within a single path segment (fnmatch semantics), while
+    ``**`` additionally spans directory separators, e.g. ``**/*.json``.
+    """
+    if "**" not in pattern:
+        return fnmatch.fnmatch(rel_path, pattern)
+    regex = re.escape(pattern)
+    # Order matters: translate ** before * so * stays within one segment.
+    regex = regex.replace(r"\*\*", "").replace(r"\*", "[^/]*")
+    regex = regex.replace("", ".*")
+    return re.fullmatch(regex, rel_path) is not None
 
 
 class DfgetClient:
@@ -202,8 +230,17 @@ class DfgetClient:
             raise InvalidArgumentError(
                 f"scheduling_policy must be one of {sorted(SchedulingPolicy)}"
             )
-        if piece_length is not None and piece_length < MIN_PIECE_LENGTH:
-            raise InvalidArgumentError("piece_length must be >= 4194304 (4 MiB)")
+        if not MIN_PRIORITY <= priority <= MAX_PRIORITY:
+            raise InvalidArgumentError(
+                f"priority must be between {MIN_PRIORITY} and {MAX_PRIORITY}"
+            )
+        if piece_length is not None and not (
+            MIN_PIECE_LENGTH <= piece_length <= MAX_PIECE_LENGTH
+        ):
+            raise InvalidArgumentError(
+                f"piece_length must be between {MIN_PIECE_LENGTH} (4 MiB) "
+                f"and {MAX_PIECE_LENGTH} (64 MiB)"
+            )
 
         download = common_pb2.Download(
             url=url,
@@ -214,7 +251,9 @@ class DfgetClient:
             scheduling_policy=SchedulingPolicy[scheduling_policy],
             overwrite=overwrite,
         )
-        download.timeout.CopyFrom(_duration(timeout or self._timeout))
+        download.timeout.CopyFrom(
+            _duration(timeout if timeout is not None else self._timeout)
+        )
         if headers:
             download.request_header.update(headers)
         if digest:
@@ -252,6 +291,9 @@ class DfgetClient:
         include_files: Optional[Sequence[str]] = None,
         max_files: int = 100,
         max_concurrent_requests: int = 5,
+        fail_fast: bool = True,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: Optional[float] = None,
         on_progress: Optional[Callable[[DownloadProgress], None]] = None,
         **kwargs,
     ):
@@ -272,6 +314,12 @@ class DfgetClient:
                 output="/tmp/qwen/",
                 recursive=True,
             )
+
+        ``include_files`` patterns use ``*`` within a path segment and ``**``
+        across directories (e.g. ``**/*.json``). For repository downloads,
+        ``fail_fast=True`` raises on the first failed file, while
+        ``fail_fast=False`` downloads everything it can and returns the
+        failures in ``RepositoryResult.errors``.
         """
         hf = common_pb2.HuggingFace(revision=revision)
         if token:
@@ -286,6 +334,9 @@ class DfgetClient:
                 include_files=include_files,
                 max_files=max_files,
                 max_concurrent_requests=max_concurrent_requests,
+                fail_fast=fail_fast,
+                headers=headers,
+                timeout=timeout,
                 on_progress=on_progress,
                 **kwargs,
             )
@@ -293,6 +344,8 @@ class DfgetClient:
             f"hf://{repo_id}/{filename.lstrip('/')}",
             output,
             hugging_face=hf,
+            headers=headers,
+            timeout=timeout,
             on_progress=on_progress,
             **kwargs,
         )
@@ -310,6 +363,9 @@ class DfgetClient:
         include_files: Optional[Sequence[str]] = None,
         max_files: int = 100,
         max_concurrent_requests: int = 5,
+        fail_fast: bool = True,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: Optional[float] = None,
         on_progress: Optional[Callable[[DownloadProgress], None]] = None,
         **kwargs,
     ):
@@ -331,6 +387,9 @@ class DfgetClient:
                 include_files=include_files,
                 max_files=max_files,
                 max_concurrent_requests=max_concurrent_requests,
+                fail_fast=fail_fast,
+                headers=headers,
+                timeout=timeout,
                 on_progress=on_progress,
                 **kwargs,
             )
@@ -338,6 +397,8 @@ class DfgetClient:
             f"modelscope://{repo_id}/{filename.lstrip('/')}",
             output,
             model_scope=ms,
+            headers=headers,
+            timeout=timeout,
             on_progress=on_progress,
             **kwargs,
         )
@@ -357,7 +418,9 @@ class DfgetClient:
     ) -> List[Entry]:
         """List entries of a directory-like URL (e.g. a hub repository)."""
         request = dfdaemon_pb2.ListTaskEntriesRequest(url=url)
-        request.timeout.CopyFrom(_duration(timeout or self._timeout))
+        request.timeout.CopyFrom(
+            _duration(timeout if timeout is not None else self._timeout)
+        )
         if headers:
             request.request_header.update(headers)
         if hugging_face is not None:
@@ -386,33 +449,56 @@ class DfgetClient:
         progress = DownloadProgress(task_id="")
         result = DownloadResult(task_id="", output=output)
         from_cache = False
+        started = False
         try:
             for response in self._stub.DownloadTask(request):
                 result.task_id = response.task_id
                 progress.task_id = response.task_id
                 kind = response.WhichOneof("response")
                 if kind == "download_task_started_response":
-                    started = response.download_task_started_response
-                    progress.total = started.content_length
-                    progress.total_pieces = len(started.pieces)
-                    result.content_length = started.content_length
-                    result.from_cache = started.is_finished
-                    if started.is_finished:
+                    started = True
+                    started_resp = response.download_task_started_response
+                    progress.total = started_resp.content_length
+                    progress.total_pieces = len(started_resp.pieces)
+                    result.content_length = started_resp.content_length
+                    result.from_cache = started_resp.is_finished
+                    if started_resp.is_finished:
                         # The task is already fully available locally. dfdaemon
                         # may still emit piece-finished messages for it; do not
                         # count them twice in the progress callback.
                         from_cache = True
-                        progress.downloaded = started.content_length
+                        progress.downloaded = started_resp.content_length
                         progress.finished_pieces = progress.total_pieces
                 elif kind == "download_piece_finished_response" and not from_cache:
                     piece = response.download_piece_finished_response.piece
                     progress.downloaded += piece.length
                     progress.finished_pieces += 1
                 if on_progress is not None:
-                    on_progress(progress)
+                    self._notify_progress(on_progress, progress)
         except grpc.RpcError as exc:
             raise self._convert_rpc_error(exc) from exc
+        if not started:
+            # dfdaemon closed the stream without ever reporting a started
+            # response: the download did not happen, so do not fake success.
+            raise DownloadError(
+                "dfdaemon closed the stream without a download started "
+                "response; the task did not complete",
+                code="INTERNAL",
+            )
         return result
+
+    @staticmethod
+    def _notify_progress(
+        callback: Callable[[DownloadProgress], None],
+        progress: DownloadProgress,
+    ) -> None:
+        # Pass a copy: the internal progress object is reused across messages
+        # and must never be shared with user code. A broken user callback must
+        # never abort an in-flight download.
+        try:
+            callback(dataclasses.replace(progress))
+        except Exception:  # noqa: BLE001
+            logger.exception("dfget on_progress callback raised; continuing")
 
     def _download_repository(
         self,
@@ -424,6 +510,7 @@ class DfgetClient:
         include_files: Optional[Sequence[str]] = None,
         max_files: int = 100,
         max_concurrent_requests: int = 5,
+        fail_fast: bool = True,
         on_progress: Optional[Callable[[DownloadProgress], None]] = None,
         headers: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = None,
@@ -442,7 +529,7 @@ class DfgetClient:
                 e
                 for e in files
                 if any(
-                    fnmatch.fnmatch(self._relative_path(root_url, e.url), p)
+                    _match_include(self._relative_path(root_url, e.url), p)
                     for p in include_files
                 )
             ]
@@ -456,6 +543,21 @@ class DfgetClient:
         result = RepositoryResult(output=output_dir)
         lock = threading.Lock()
 
+        # User callbacks run on multiple worker threads here; serialize them so
+        # callbacks see a clean, ordered stream of events.
+        if on_progress is not None:
+            _user_progress = on_progress
+
+            def _locked_progress(p: DownloadProgress) -> None:
+                with lock:
+                    _user_progress(p)
+
+            progress_callback: Optional[Callable[[DownloadProgress], None]] = (
+                _locked_progress
+            )
+        else:
+            progress_callback = None
+
         def _download_one(entry: Entry) -> DownloadResult:
             rel = self._relative_path(root_url, entry.url)
             output_path = os.path.join(output_dir, *rel.split("/"))
@@ -467,15 +569,26 @@ class DfgetClient:
                 timeout=timeout,
                 hugging_face=hugging_face,
                 model_scope=model_scope,
-                on_progress=on_progress,
+                on_progress=progress_callback,
                 **kwargs,
             )
             with lock:
                 result.files.append(download_result)
             return download_result
 
+        def _download_guarded(entry: Entry) -> None:
+            try:
+                _download_one(entry)
+            except Exception as exc:  # noqa: BLE001
+                if fail_fast:
+                    raise
+                # Collect the failure and keep the successfully downloaded
+                # files instead of discarding everything.
+                with lock:
+                    result.errors.append((entry.url, exc))
+
         with ThreadPoolExecutor(max_workers=max_concurrent_requests) as pool:
-            list(pool.map(_download_one, files))
+            list(pool.map(_download_guarded, files))
         return result
 
     def _list_entries_recursive(

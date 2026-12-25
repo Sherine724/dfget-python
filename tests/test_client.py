@@ -162,6 +162,87 @@ class TestDownload:
         )
         assert events == [(100, 2), (100, 2), (100, 2)]
 
+    def test_empty_stream_raises(self, client, tmp_path):
+        client._stub.DownloadTask.return_value = iter([])
+        with pytest.raises(DownloadError) as exc_info:
+            client.download(
+                "https://example.com/file.txt", str(tmp_path / "file.txt")
+            )
+        assert "without a download started response" in str(exc_info.value)
+
+    def test_on_progress_exception_does_not_break_download(self, client, tmp_path):
+        client._stub.DownloadTask.return_value = iter(
+            [
+                started_response(content_length=100),
+                piece_finished_response(0, 0, 40),
+                piece_finished_response(1, 40, 60),
+            ]
+        )
+        calls = []
+
+        def broken(p):
+            calls.append(p)
+            raise ValueError("user callback bug")
+
+        result = client.download(
+            "https://example.com/file.txt",
+            str(tmp_path / "file.txt"),
+            on_progress=broken,
+        )
+        assert result.content_length == 100
+        assert len(calls) == 3
+
+    def test_progress_objects_are_copies(self, client, tmp_path):
+        client._stub.DownloadTask.return_value = iter(
+            [
+                started_response(content_length=100),
+                piece_finished_response(0, 0, 40),
+                piece_finished_response(1, 40, 60),
+            ]
+        )
+        events = []
+        client.download(
+            "https://example.com/file.txt",
+            str(tmp_path / "file.txt"),
+            on_progress=events.append,
+        )
+        assert len({id(e) for e in events}) == len(events)
+        assert [e.downloaded for e in events] == [0, 40, 100]
+
+    def test_piece_length_upper_bound(self, client, tmp_path):
+        with pytest.raises(InvalidArgumentError):
+            client.download(
+                "https://example.com/file.txt",
+                str(tmp_path / "file.txt"),
+                piece_length=128 * 1024 * 1024,
+            )
+        # The 64 MiB boundary itself is valid.
+        client._stub.DownloadTask.return_value = iter([started_response()])
+        client.download(
+            "https://example.com/file.txt",
+            str(tmp_path / "file2.txt"),
+            piece_length=64 * 1024 * 1024,
+        )
+
+    def test_invalid_priority(self, client, tmp_path):
+        for bad in (-1, 7):
+            with pytest.raises(InvalidArgumentError):
+                client.download(
+                    "https://example.com/file.txt",
+                    str(tmp_path / "file.txt"),
+                    priority=bad,
+                )
+
+    def test_timeout_zero_is_kept(self, client, tmp_path):
+        client._stub.DownloadTask.return_value = iter([started_response()])
+        client.download(
+            "https://example.com/file.txt",
+            str(tmp_path / "file.txt"),
+            timeout=0,
+        )
+        request = client._stub.DownloadTask.call_args.args[0]
+        assert request.download.timeout.seconds == 0
+
     def test_output_exists(self, client, tmp_path):
         existing = tmp_path / "file.txt"
         existing.write_text("data")
@@ -232,7 +313,11 @@ class TestHuggingFace:
                 ]
             )
         )
-        client._stub.DownloadTask.return_value = iter([started_response()])
+        # A list (re-iterable) is needed because the stub is called once per
+        # file in repository mode; a single-use iterator would be exhausted.
+        client._stub.DownloadTask.side_effect = lambda *a, **k: iter(
+            [started_response()]
+        )
         result = client.download_huggingface(
             "Qwen/Qwen2.5-0.5B-Instruct",
             output=str(tmp_path / "repo"),
@@ -284,6 +369,68 @@ class TestHuggingFace:
         )
         assert client._stub.DownloadTask.call_count == 1
         assert result.files[0].output.endswith("config.json")
+
+    def test_repository_include_files_globstar(self, client, tmp_path):
+        root = "hf://org/repo/"
+        client._stub.ListTaskEntries.return_value = (
+            dfdaemon_pb2.ListTaskEntriesResponse(
+                entries=[
+                    dfdaemon_pb2.Entry(url=root + "subdir/config.json"),
+                    dfdaemon_pb2.Entry(url=root + "model.safetensors"),
+                ]
+            )
+        )
+        client._stub.DownloadTask.return_value = iter([started_response()])
+        result = client.download_huggingface(
+            "org/repo",
+            output=str(tmp_path / "repo"),
+            recursive=True,
+            include_files=["**/*.json"],
+        )
+        assert client._stub.DownloadTask.call_count == 1
+        assert result.files[0].output.endswith(os.path.join("subdir", "config.json"))
+
+    def test_repository_fail_fast_false_collects_errors(self, client, tmp_path):
+        root = "hf://org/repo/"
+        client._stub.ListTaskEntries.return_value = (
+            dfdaemon_pb2.ListTaskEntriesResponse(
+                entries=[
+                    dfdaemon_pb2.Entry(url=root + "broken.json"),
+                    dfdaemon_pb2.Entry(url=root + "ok.json"),
+                ]
+            )
+        )
+        client._stub.DownloadTask.side_effect = [
+            FakeRpcError(),
+            iter([started_response()]),
+        ]
+        result = client.download_huggingface(
+            "org/repo",
+            output=str(tmp_path / "repo"),
+            recursive=True,
+            fail_fast=False,
+            max_concurrent_requests=1,
+        )
+        assert len(result.files) == 1
+        assert len(result.errors) == 1
+        assert result.errors[0][0] == root + "broken.json"
+        assert isinstance(result.errors[0][1], DownloadError)
+
+    def test_repository_fail_fast_true_raises(self, client, tmp_path):
+        root = "hf://org/repo/"
+        client._stub.ListTaskEntries.return_value = (
+            dfdaemon_pb2.ListTaskEntriesResponse(
+                entries=[dfdaemon_pb2.Entry(url=root + "broken.json")]
+            )
+        )
+        client._stub.DownloadTask.side_effect = FakeRpcError()
+        with pytest.raises(DownloadError):
+            client.download_huggingface(
+                "org/repo",
+                output=str(tmp_path / "repo"),
+                recursive=True,
+                max_concurrent_requests=1,
+            )
 
 
 class TestModelScope:
