@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-test:
+    name: Unit tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Unit tests
+        run: pytest tests/test_client.py -v
+
+  integration-test:
+    name: Integration tests (real dfdaemon)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Start dfdaemon + scheduler
+        run: |
+          set -euxo pipefail
+          # Install a minimal Dragonfly cluster (scheduler + dfdaemon) from the
+          # official release tarballs, matching the versions used for manual
+          # integration verification.
+          curl -fL -o /tmp/client.tar.gz \
+            https://github.com/dragonflyoss/client/releases/download/v1.5.16/dragonfly-client-v1.5.16-x86_64-unknown-linux-gnu.tar.gz
+          curl -fL -o /tmp/server.tar.gz \
+            https://github.com/dragonflyoss/dragonfly/releases/download/v2.5.5/dragonfly-2.5.5-linux-amd64.tar.gz
+
+          mkdir -p /tmp/client /tmp/server
+          tar xzf /tmp/client.tar.gz -C /tmp/client --strip-components=1
+          tar xzf /tmp/server.tar.gz -C /tmp/server --strip-components=1
+
+          sudo install -m 755 /tmp/client/dfdaemon /usr/local/bin/dfdaemon
+          sudo install -m 755 /tmp/client/dfget /usr/local/bin/dfget
+          sudo install -m 755 /tmp/server/scheduler /usr/local/bin/scheduler
+
+          sudo mkdir -p /etc/dragonfly /var/run/dragonfly /var/log/dragonfly /var/cache/dragonfly
+
+          sudo tee /etc/dragonfly/dynconfig.yaml >/dev/null <<'EOF'
+          scheduler:
+            addr: '127.0.0.1:8002'
+            addrs: ['127.0.0.1:8002']
+          EOF
+
+          sudo tee /etc/dragonfly/scheduler.yaml >/dev/null <<'EOF'
+          server:
+            port: 8002
+            logDir: /var/log/dragonfly
+            cacheDir: /var/cache/dragonfly
+          job:
+            enable: false
+          metrics:
+            enable: false
+          EOF
+
+          sudo tee /etc/dragonfly/scheduler-dynconfig.yaml >/dev/null <<'EOF'
+          applications: []
+          seedPeerClusterConfig:
+            loadLimit: 2000
+          schedulerClusterConfig:
+            candidateParentLimit: 3
+            filterParentLimit: 15
+          schedulerClusterClientConfig:
+            loadLimit: 200
+          EOF
+
+          nohup sudo scheduler --config /etc/dragonfly/scheduler.yaml \
+            --dynconfig /etc/dragonfly/scheduler-dynconfig.yaml >/tmp/scheduler.log 2>&1 &
+          nohup sudo dfdaemon >/tmp/dfdaemon.log 2>&1 &
+
+          # Wait for the unix socket to appear.
+          for i in $(seq 1 30); do
+            if [ -S /var/run/dragonfly/dfdaemon.sock ]; then break; fi
+            sleep 1
+          done
+          test -S /var/run/dragonfly/dfdaemon.sock
+          ls -l /var/run/dragonfly/
+
+      - name: Integration tests
+        env:
+          DFGET_HF_BASE_URL: https://hf-mirror.com
+        run: pytest tests/test_integration.py -v
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dragonfly-logs
+          path: |
+            /tmp/scheduler.log
+            /tmp/dfdaemon.log
+          retention-days: 7
